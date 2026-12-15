@@ -23,7 +23,19 @@ superseded. Its scientific and access requirements still apply.
 
 ## Scientific review
 
-Only the public routing of the Collection Atlas may be used, never its georeferencing conclusions. No searches for earlier investigations or unpublished coordinates. Respect access and confidentiality. Do not reverse deliberate generalization. Keep this project internal.
+For the authorized CM Vertebrate Paleontology reconciliation use the transferred Atlas
+research, supplied point, estimates and references as candidate evidence. Keep the intake
+immutable and verify its checks before resuming. Count shared evidence once. This project
+owns the resulting research decisions. Prior project release holds are historical context
+for internal analysis. Respect actual source restrictions and deliberate generalization.
+Other Atlas use remains routing only. No searches for unrelated earlier investigations or
+unpublished coordinates. Keep this project internal.
+
+Check the private current pointer and the reconciliation section in HANDOFF before
+building. Keep the original independent checkpoint intact. New batches belong under
+research/locality_investigations/reconciliation and outputs under a new dated revision.
+Read the five instructions in the dated atlas_intake folder. A schema-valid return can
+still be incomplete. Do not import, publish or change museum data.
 
 Verify the snapshot SHA-256 before processing. Maintain a one-to-one review ledger in input order with gbifID, occurrenceID and source record index. Catalogue strings are not keys. Preserve raw values including typos and every blank. No speculative taxonomic corrections. Keep internal decisions separate from institutional verification. Record exceptions and contradictions.
 

@@ -1,4 +1,4 @@
-"""Stream scientific rows into the formatted Artifact Tool sheets. All catalogue text stays literal."""
+"""Stream the full scientific tables into the formatted Artifact Tool workbook."""
 from assess import *
 from xml.sax.saxutils import escape
 from functools import lru_cache
@@ -20,7 +20,10 @@ def clean(v):
 def literal(addr,s,v):
  assert len(v)<=32767
  return f'<c r="{addr}" s="{s}" t="inlineStr"><is><t xml:space="preserve">{clean(v)}</t></is></c>'
+def numeric(addr,s,v):
+ return f'<c r="{addr}" s="{s}"><v>{v}</v></c>'
 def prepare_raw(work):
+ from layout import integer_token
  check()
  out=work/'source_rows.xml'
  n=0;maxlen=co.Counter();risk=co.Counter();mismatch=[];bad=[]
@@ -34,14 +37,22 @@ def prepare_raw(work):
     if v[0] in '=+-@' and not re.fullmatch(r'-?[0-9]+([.][0-9]+)?',v):risk[head[i]]+=1
     assert not re.search('[\x00-\x08\x0b\x0c\x0e-\x1f]',v)
     if len(v)>maxlen[i]:maxlen[i]=len(v)
-    cells.append(literal(cc[i]+str(x),'RAWSTYLE',v))
+    addr=cc[i]+str(x)
+    if i==keys['catalogNumber']:
+     cell=numeric(addr,'RAWCATSTYLE',v) if integer_token(v) else literal(addr,'RAWCATSTYLE',v)
+    else:
+     cell=literal(addr,'RAWSTYLE',v)
+    cells.append(cell)
    a=row[keys['catalogNumber']];b=row[keys['occurrenceID']].rsplit(':',1)[-1]
    if a!=b:mismatch.append([x,*[row[k] for k in keys.values()],'spacing' if a.replace(' ','')==b.replace(' ','') else 'substantive'])
    h.write(f'<row r="{x}">'+''.join(cells)+'</row>\n')
  assert n==84309
  save(RES/'identifier_audit.csv',['sourceRow',*keys,'comparison'],mismatch)
  print('Safe literal strings. Potentially formula-like input by column',risk,'Longest field',max(maxlen.values()),'ID suffix differences',Counter(l[-1] for l in mismatch))
- dump(work/'raw.json',{'hash':HASH,'rows':n,'bytes':out.stat().st_size,'header':head,'sample':[[v for v in d.values()] for d in __import__('itertools').islice(rows(),3)],'width':[max(16,min(55,max(len(k)+6,maxlen[i]+2))) for i,k in enumerate(head)]})
+ raw_widths={'gbifID':14,'catalogNumber':14,'occurrenceID':28,'verbatimLocality':34,'scientificName':28}
+ dump(work/'raw.json',{'hash':HASH,'rows':n,'bytes':out.stat().st_size,'header':head,
+  'sample':[[v for v in d.values()] for d in __import__('itertools').islice(rows(),3)],
+  'width':[raw_widths.get(k,max(11,min(23,max(len(k)+2,maxlen[i]+2)))) for i,k in enumerate(head)]})
  print('Source prepared',n,out.stat().st_size)
 def linkval(v,j,ix,row):
  if not v:return ('','')
@@ -58,7 +69,7 @@ def linkval(v,j,ix,row):
 def xml(b):return et.tostring(b,encoding='UTF-8',xml_declaration=True)
 def assemble(work):
  from review import op
- from layout import names
+ from layout import names,cell_value,row_height
  d=json.loads((work/'layout.json').read_bytes())
  assert d['m']==json.loads((RES/'progress_manifest.json').read_bytes())
  source=work/'format.xlsx'
@@ -70,14 +81,15 @@ def assemble(work):
   for t in d['sheets']:
    ix=t['i'];n=t['rows'];name=f'xl/worksheets/sheet{ix+1}.xml'; sh=et.fromstring(zin.read(name))
    cellgrid=sh.find(N('sheetData'));ncol=len(t['widths']);nrow=cellgrid[0]
-   fields=t['sample'][0];letters=[col(j+1) for j in range(ncol)]
+   fields=t['fields'];letters=[col(j+1) for j in range(ncol)]
    styles={c.get('r')[:-1]:c.get('s','0') for c in cellgrid[1]}
    st=[styles[x] for x in letters]
    headstyles=[c.get('s','0') for c in nrow]
    assert len(st)==len(headstyles)==ncol,(ix,len(st),len(headstyles),ncol)
    edge=f'{letters[-1]}{n}';frz=2 if ix in (1,2,4,5,6) else 1
    pane=sh.find('.//'+N('pane'));pane.set('xSplit',str(frz));pane.set('topLeftCell',letters[frz]+'2');pane.set('activePane','bottomRight')
-   view=sh.find('.//'+N('sheetView'));view.set('zoomScale','85' if ncol>10 else '95')
+   view=sh.find('.//'+N('sheetView'));view.set('zoomScale','90' if ncol>10 else '100')
+   sh.find(N('sheetFormatPr')).set('defaultRowHeight',str(t['defaultRowHeight']))
    for dim in sh.findall(N('dimension')):sh.remove(dim)
    sh.insert(sh.index(sh.find(N('sheetViews'))),et.Element(N('dimension'),ref='A1:'+edge))
    for r in list(cellgrid):cellgrid.remove(r)
@@ -99,29 +111,35 @@ def assemble(work):
    targets={};refs=[]
    rel=et.Element('{'+PK+'}Relationships',nsmap={None:PK})
    linkcols={int(v) for v in t['links']}
-   num=set(t['number'])
+   formats={int(j):mode for j,mode in t['formats'].items()}
    with z.open(name,'w') as w:
     w.write(prefix)
-    hh=58 if ix==7 else 48
+    hh=t['headerHeight']
     head=''.join(literal(letters[j]+'1',headstyles[j],v) for j,v in enumerate(fields))
     w.write(f'<row r="1" ht="{hh}" customHeight="1">{head}</row>\n'.encode())
     if ix==7:
-     assert len(set(st))==1
+     cat_idx=fields.index('catalogNumber')
+     text_styles=set(st[:cat_idx]+st[cat_idx+1:])
+     assert len(text_styles)==1 and st[cat_idx] not in text_styles
+     text_style=text_styles.pop().encode()
+     cat_style=st[cat_idx].encode()
      with (work/'source_rows.xml').open('rb') as raw:
-      for line in raw:w.write(line.replace(b'RAWSTYLE',st[0].encode()).replace(b'"><c ',b'" ht="45" customHeight="1"><c ',1))
+      for line in raw:
+       line=line.replace(b' s="RAWSTYLE" t="inlineStr"><is>',b' s="'+text_style+b'" t="inlineStr"><is>')
+       line=line.replace(b' s="RAWCATSTYLE" t="inlineStr"><is>',b' s="'+cat_style+b'" t="inlineStr"><is>')
+       w.write(line.replace(b' s="RAWCATSTYLE"><v>',b' s="'+cat_style+b'"><v>'))
     else:
      src=op(names[ix]) if ix!=8 else work/'dictionary.csv'
      with src.open(encoding='utf-8-sig',newline='') as inp:
       rr=csv.reader(inp);assert next(rr)==fields
       for pos,row in enumerate(rr,2):
        assert len(row)==ncol,(pos,len(row))
-       cells=[];height=1
+       cells=[]
        for j,v in enumerate(row,1):
         if not v:continue
         addr=letters[j-1]+str(pos);style=st[j-1]
-        if j in num:
-         assert math.isfinite(float(v))
-         cells.append(f'<c r="{addr}" s="{style}"><v>{v}</v></c>')
+        if (value:=cell_value(v,formats.get(j))) is not None:
+         cells.append(numeric(addr,style,value))
         elif j in linkcols:
          label,url=linkval(v,j,ix,row)
          if ix==1 and (j in (16,17,18) or (j==19 and len(url)<250)):
@@ -136,11 +154,10 @@ def assemble(work):
            refs.append(f'<x:hyperlink ref="{addr}" r:id="{targets[url]}"/>')
           cells.append(literal(addr,style,label))
         else:
-         lim=max(9,t['widths'][j-1]*.84)
-         if len(v)>.8*lim:height=max(height,sum(max(1,math.ceil(len(q)/lim)) for q in v.split('\n')))
          cells.append(literal(addr,style,v))
-       h=min(400,14*height+(6 if height>1 else 1))
-       w.write((f'<row r="{pos}" ht="{h}" customHeight="1">'+''.join(cells)+'</row>\n').encode())
+       h=row_height(row,t)
+       height=f' ht="{h}" customHeight="1"' if h!=t['defaultRowHeight'] else ''
+       w.write((f'<row r="{pos}"{height}>'+''.join(cells)+'</row>\n').encode())
       assert pos==n,(ix,pos,n)
     if refs:
      assert len(refs)<65530

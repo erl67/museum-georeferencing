@@ -1,6 +1,6 @@
 """Fail-closed checks on the actual saved file, every source cell, every landmark and record join."""
 from review import *
-from layout import names,tabs
+from layout import names,tabs,cell_value,excel_epoch
 from stream import col,N,R,et,zipfile
 from xml.parsers import expat
 from xml.sax.saxutils import unescape
@@ -115,7 +115,7 @@ def audit():
  print('Validated records, evidence, coordinates, parents and map treatment.',status,nonblank,typesByStage,'County checks',issues[:24],flush=True)
  return dict(records=n,stages=status,typed=typesByStage,checks=nonblank,uniqueCentres=len(points),distinctRadiiAndCentres=len(geos),mappedJurisdictions=len(geo),mappedWithCountyField=issues,features=len(pts),evidencePairs=len(evidence),largestGroups=[dict(label=reg[k]['Verbatim locality'],records=v) for k,v in sites.most_common(10)])
 
-def rowparts(z,name):
+def rowparts(z,name,table):
  parser=expat.ParserCreate(namespace_separator='|')
  prefix=b'';rest=b''
  with z.open(name) as f:
@@ -124,6 +124,7 @@ def rowparts(z,name):
    if not prefix:
     prefix,chunk=chunk.split(b'<x:sheetData>',1)
     assert b'state="frozen"' in prefix and b'xSplit="' in prefix
+    assert f'defaultRowHeight="{table["defaultRowHeight"]}"'.encode() in prefix
    parts=(rest+chunk).split(b'</row>\n')
    rest=parts.pop()
    yield from parts
@@ -145,11 +146,15 @@ def excel(work,book):
   assert [v.get('name') for v in et.fromstring(z.read('xl/workbook.xml')).find(N('sheets'))]==tabs
   st=et.fromstring(z.read('xl/styles.xml'))
   assert b'Helvetica Neue' in z.read('xl/styles.xml')
-  styles=len(st.find(N('cellXfs')))
+  xfs=st.find(N('cellXfs'))
+  styles=len(xfs)
+  number_formats={el.get('numFmtId'):el.get('formatCode') for el in st.iter(N('numFmt'))}
   summ=et.fromstring(z.read('xl/worksheets/sheet1.xml'))
   assert not summ.xpath('//*[@t="e"]')
   v={r.get('r'):r.findtext(N('v')) for r in summ.iter(N('c'))}
-  for i,q in {9:m['counts']['Reviewed and resolved'],10:m['counts']['Reviewed but unresolved'],11:m['counts']['Awaiting review'],12:m['total'],13:m['fullyReviewed'],14:1,15:m['counts']['Reviewed and resolved'],16:sum(m['proposedConfidence'][k] for k in m['proposedConfidence'] if k in ('Very high','High','Moderate')),17:m['counts']['mapped release hold'],18:m['distributions']['outcome']['Georeferenced to parent locality'],24:m['counts']['types mapped'],33:m['medianRadiusM']}.items():
+  for i,q in {9:m['counts']['Reviewed and resolved'],10:m['counts']['Reviewed but unresolved'],11:m['counts']['Awaiting review'],12:m['total'],13:m['fullyReviewed'],14:1,15:m['counts']['Reviewed and resolved'],16:sum(m['proposedConfidence'][k] for k in m['proposedConfidence'] if k in ('Very high','High','Moderate')),17:m['counts']['mapped release hold'],18:m['distributions']['outcome'].get('Georeferenced to parent locality',0),24:m['counts']['types mapped'],33:m['medianRadiusM']}.items():
+   if m.get('reconciliation') and i in (17,18):
+    q=m['counts']['new G' if i==17 else 'changed G']
    assert float(v['C'+str(i)])==q,(i,v['C'+str(i)],q)
   for i in [*range(9,25),*range(27,33),*range(40,46)]:assert abs(float(v['D'+str(i)])-float(v['C'+str(i)])/m['total'])<1e-10
   assert int(v['I30'])==m['registryRows'] and int(v['I37'])==m['exportedOccurrences']
@@ -157,17 +162,29 @@ def excel(work,book):
    ix=t['i'];fname=f'xl/worksheets/sheet{ix+1}.xml'
    rel=f'xl/worksheets/_rels/sheet{ix+1}.xml.rels'
    targets={r.get('Id'):r.get('Target') for r in et.fromstring(z.read(rel))} if rel in z.namelist() else {}
-   expected={};ct=0;fn=0;ncol=len(t['widths']);rows=rowparts(z,fname);cs={col(i+1):i for i in range(ncol)}
+   expected={};ct=0;fn=0;ncol=len(t['widths']);rows=rowparts(z,fname,t);cs={col(i+1):i for i in range(ncol)}
+   format_columns={int(j):mode for j,mode in t['formats'].items()}
+   numeric_fields=Counter()
+   heights=Counter()
    csvpath=(work/'dictionary.csv' if ix==8 else F if ix==7 else op(names[ix]))
    with csvpath.open('r',encoding='utf-8-sig',newline='') as inp:
     for n,orig in enumerate(csv.reader(inp,strict=True),1):
      xml=next(rows).decode()
      assert xml.startswith('<row r="'+str(n)+'"') and len(orig)==ncol
+     height=re.search(r' ht="(\d+)"',xml[:xml.index('>')])
+     height=int(height[1]) if height else t['defaultRowHeight']
+     if n==1:assert height==t['headerHeight']
+     elif ix==7:assert height==t['defaultRowHeight']
+     elif ix==1:assert height in (14,26)
+     if n>1:heights[height]+=1
      cur=['']*ncol
      for c,no,sty,k,s,f,val in cells.findall(xml):
       assert no==str(n) and int(sty)<styles
       pos=cs[c];addr=c+no
+      mode=format_columns.get(pos+1) if n>1 else None
+      numeric_value=cell_value(orig[pos],mode)
       if k=='inlineStr':
+       assert numeric_value is None,(ix,addr,orig[pos],mode)
        q=decode(s)
        if n>1 and str(pos+1) in t['links'] and orig[pos].startswith(('http:','https:','10.')):
         expected[addr]=orig[pos] if orig[pos].startswith('http') else 'https://doi.org/'+orig[pos];q=orig[pos]
@@ -176,16 +193,22 @@ def excel(work,book):
        a=re.fullmatch(r'HYPERLINK\("([^"]+)","([^"]+)"\)',decode(f));assert a and a.group(2)==val
        q=a.group(1);fn+=1
       else:
-       assert n>1 and not k and ix!=7 and pos+1 in t['number'] and math.isfinite(float(val))
-       q=val
+       assert not k and not f and numeric_value==val,(ix,addr,orig[pos],val,mode)
+       if mode=='date':
+        assert number_formats[xfs[int(sty)].get('numFmtId')]=='yyyy-mm-dd'
+        serial=int(val)
+        q=(excel_epoch+datetime.timedelta(days=serial+(serial<60))).isoformat()
+       else:q=val
+       numeric_fields[t['fields'][pos]]+=1
       assert not cur[pos];cur[pos]=q;ct+=1
      assert cur==orig,(ix,n,[(j,x[:50],y[:50]) for j,(x,y) in enumerate(zip(cur,orig)) if x!=y][:3])
     suffix=next(rows).decode()
     assert n==t['rows'] and next(rows,None) is None and f'ref="A1:{col(ncol)}{n}"' in suffix
     actual={addr:targets[k] for addr,k in re.findall('<x:hyperlink ref="([^"]+)" r:id="([^"]+)"',suffix)}
     assert actual==expected and len(actual)<65530
-    if ix==1:assert fn+len(actual)==2*m['total']+m['exportedOccurrences']+m['counts']['independent research']
-    res[t['tab']]=dict(records=n-1,columns=ncol,populatedCells=ct,linkFormulas=fn,nativeLinks=len(actual))
+    if ix==1:assert fn+len(actual)==2*m['total']+m.get('externalMapLinks',m['exportedOccurrences'])+m['counts']['independent research']
+    res[t['tab']]=dict(records=n-1,columns=ncol,populatedCells=ct,linkFormulas=fn,
+                       nativeLinks=len(actual),numericCells=dict(numeric_fields),rowHeights=dict(heights))
     tot+=ct;fcount+=fn;links+=len(actual)
     print('Matched',t['tab'],n-1,'records',ct,'nonempty cells incl header',flush=True)
  return dict(summary='Summary count and share caches reconciled, chart XML parsed',tables=res,populatedCells=tot,linkFormulas=fcount,relationshipLinks=links)

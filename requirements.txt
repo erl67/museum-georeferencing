@@ -1,6 +1,8 @@
 # Python packages used for the local checkpoint with CPython 3.12.
 # Workbook rendering and optional source retrieval are described in README.md.
+fastjsonschema==2.21.2
 geographiclib==2.1
+jsonschema==4.26.0
 lxml==6.1.1
 numpy==2.3.5
 pyproj==3.8.0

@@ -61,6 +61,9 @@ def check_checkpoint():
     print(f"Verified {len(batches)} investigation batch names.", flush=True)
     subprocess.run([sys.executable, "-B", "-X", "utf8", "scripts/check_delivery.py"],
                    cwd=ROOT, check=True)
+    if "reconciliation" in progress or (RESEARCH / "atlas_exports/current.json").exists():
+        subprocess.run([sys.executable, "-B", "-X", "utf8", "scripts/check_reconciliation.py"],
+                       cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":
