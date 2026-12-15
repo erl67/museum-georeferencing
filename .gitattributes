@@ -1,2 +1,20 @@
-# Auto detect text files and perform LF normalization
+# Keep source and documentation consistent across checkouts.
 * text=auto
+.gitattributes text eol=lf
+.gitignore text eol=lf
+*.md text eol=lf
+*.py text eol=lf
+*.mjs text eol=lf
+*.ps1 text eol=crlf
+requirements*.txt text eol=lf
+
+# Preserve byte-level checksums even if a reviewed fixture is added later.
+*.csv -text
+*.tsv -text
+*.geojson -text
+*.xlsx binary
+*.gpkg binary
+*.pdf binary
+*.zip binary
+*.png binary
+*.jpg binary
