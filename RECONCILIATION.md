@@ -61,7 +61,13 @@ private backup with the previous handoff, source and software.
    publication do not provide independent locality control.
 4. Use explicit lists of gbifID strings for `only` and `except`. Every
    occurrence belongs to at most one current rule. After a split, narrow the
-   live selector of the former rule and give amended results a later revision.
+   former membership explicitly and give amended results a later revision.
+   To leave prior batches untouched, append a later-sorting replacement batch.
+   Its `supersedesRules` maps each replaced rule ID to its original batch file
+   SHA-256. Each new rule uses a fresh ID and one `replacesRule`. It inherits
+   all original source IDs and may add sources declared in the new file.
+   The loader checks the old file digest, strict revision increase, disjoint
+   membership and exact coverage of each predecessor. Never edit a pinned file.
    A catalogue note is accepted only when it resolves to one member within the
    already verified set. Record the prior interpretation and reason for
    changing it. Keep old decisions and frozen inputs intact.
@@ -82,15 +88,14 @@ Use the Python environment and bundled spreadsheet tools described in README.md
 with requirements.txt. The staging interpreter must have the GIS dependencies.
 The schema check can use a separate Python with geographiclib, fastjsonschema
 and jsonschema. Use Python without optimization. Node must resolve the
-Artifact Tool package from `local/build/reconcile/`. Set `$sheetTools` to
-the Spreadsheets container_tools directory. Supply a new chronological version
+Artifact Tool package from `local/build/reconcile/`. Supply a new chronological version
 in YYYY-MM-DD-rNN format. The following commands are separate gates.
 
 ```powershell
 $version = Read-Host 'New checkpoint'
 python -B -X utf8 scripts/reconcile.py stage $version
 python -B -X utf8 scripts/check_reconciliation.py --stage $version
-python -B -X utf8 scripts/reconcile.py workbook $version --tools $sheetTools --prepare
+python -B -X utf8 scripts/reconcile.py workbook $version --prepare
 ```
 
 Stage replays the original 105 investigation files and all saved reconciliation
@@ -98,6 +103,12 @@ batches. It verifies exact original membership, disjoint selectors, source
 order, raw fields and previous decisions. All comparison classes are retained.
 The return is source-ordered UTF-8 JSON Lines in a gzip stream with mtime 0.
 The scientific CSVs and two GeoJSON layers come from the same decisions.
+
+The reconciliation workbook uses the project's own template checks and
+print settings by default. The nine rendered sheets, formula caches, frozen
+headers and font styles are checked before or during assembly. Environments
+with the earlier spreadsheet utilities may still pass `--tools $sheetTools`
+to use the legacy formatting step. Both paths require the final cell audit.
 
 Inspect the staged scientific tables in `local/build/reconcile/<checkpoint>/`
 and the rendered workbook previews in the parent scratch directory. Review
@@ -126,6 +137,12 @@ are in `research/atlas_exports/<checkpoint>/`. Preserve every dated revision.
 After an interrupted installation verify the actual hashes and reconcile
 any unselected directories before proceeding. Never select a version by date
 of modification or regenerate a missing scientific input from the web.
+
+When pending reaches zero, the review queue continues to include conditional
+positions, unresolved cases and other checks. The report and handoff list
+priority follow-up from the reviewed records. A disposition at a regional
+scale does not establish a collecting station. Keep the original independent
+manifest counts separate from the reconciliation member.
 
 ## Future Atlas integration
 

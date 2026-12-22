@@ -14,6 +14,7 @@ import subprocess
 import sys
 from collections import Counter, defaultdict
 from contextlib import ExitStack
+from datetime import date as calendar_date
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlencode
@@ -123,8 +124,24 @@ def load_rules(db):
         members[getkey(d)][d['gbifID']]=d['catalogNumber']
     assert len(members)==3758
     rules, source, by_id = {}, {}, {}
+    seen_rules=set()
     for path in sorted(BATCHES.glob('*.json')):
         batch=read(path)
+        # A later file may partition an entire prior decision, never part of it.
+        # Pin the input bytes and keep the original batch and its evidence intact.
+        parents={}
+        remaining={}
+        for old,digest in batch.get('supersedesRules',{}).items():
+            parent=parents[old]=rules.pop(old)
+            assert sha(ROOT/parent['file'])==digest,old
+            ids=remaining[old]={g for g,r in by_id.items() if r is parent}
+            assert len(ids)==parent['count'],old
+            for g in ids:
+                del by_id[g]
+        # Bibliographic errata amend the register without editing sealed sources.
+        for sid,change in batch.get('sourceDateCorrections',{}).items():
+            assert source[sid]['accessed']==change['was'] and change['reason'],sid
+            source[sid]['accessed']=calendar_date.fromisoformat(change['now']).isoformat()
         for sid,s in batch['sources'].items():
             assert sid not in source and all(k in s for k in (*SOURCE_KEYS,'rights')),sid
             assert s['url'] is None or re.fullmatch(r'https://\S+',s['url']), (sid,s['url'])
@@ -136,7 +153,8 @@ def load_rules(db):
             rule.setdefault('aliases',[])
             assert isinstance(rule['aliases'],list) and all(isinstance(s,str) for s in rule['aliases']),rid
             assert all(k in rule for k in ('place','confidence','method','scope','next','note','disputed','check')),rid
-            assert rid not in rules and rule['count']>0 and rule['rationale'] and rule['budget'],rid
+            assert rid not in seen_rules and rule['count']>0 and rule['rationale'] and rule['budget'],rid
+            seen_rules.add(rid)
             pairs=rule['pairs']
             assert len(set(pairs))==len(pairs) and set(pairs)<=members.keys(),rid
             all_ids={g:cat for p in pairs for g,cat in members[p].items()}
@@ -147,7 +165,16 @@ def load_rules(db):
             ids=set(only)-set(exclude)
             assert len(ids)==rule['count'] and all(ids & members[p].keys() for p in pairs), (rid,len(ids))
             assert not (ids & by_id.keys()),(rid,list(ids & by_id.keys())[:3])
-            assert set(rule['sources'])<=batch['sources'].keys() and rule['sources'],rid
+            inherited=set()
+            if parents:
+                old=rule['replacesRule']
+                assert ids<=remaining[old],rid
+                remaining[old]-=ids
+                inherited=set(parents[old]['sources'])
+                assert inherited<=set(rule['sources']) and rule['revision']>parents[old]['revision'],rid
+            else:
+                assert 'replacesRule' not in rule,rid
+            assert set(rule['sources'])<=batch['sources'].keys()|inherited and rule['sources'],rid
             assert len(rule['sources'])==len(set(rule['sources'])),rid
             item_notes=rule.get('specimens',{})
             for cat in item_notes:
@@ -169,6 +196,7 @@ def load_rules(db):
                     assert radius and rule['origin']=='research' and rule['primary'] and rule['check'],rid
             rules[rid]=rule
             by_id.update(dict.fromkeys(ids,rule))
+        assert not any(remaining.values()),'Incomplete replacement partition'
     return rules,source,by_id
 
 
@@ -556,6 +584,10 @@ def assemble(work,db,start,queue,older,oldreg,prevcost,rules,sources,by_id,test)
     assert [cohorts[k].total() for k in ('Type','Type without G proposal','Former map hold with G position',
            'Earlier outside','8,401 review','Retained without radius','different','excluded')]==[491,27,34074,25179,8401,4301,2829,25]
     other=case_tables(work,db,sites,oldreg,queue,covered,sources,test)
+    # A missing Counter key reads as zero but disappears on JSON export.
+    counts.setdefault(STAGES[2],0)
+    distros['disposition'].setdefault('pending',0)
+    assert counts[STAGES[2]]==distros['disposition']['pending']==TOTAL-len(by_id)
     m=dict(reconciliation=version,total=TOTAL,geographicallyReviewed=TOTAL-counts[STAGES[2]],counts=counts,
            dispositions=distros['disposition'],distributions=distros,proposedConfidence=conf,cohorts=cohorts,movements=gaps,
            minimumRadiusM=min(radii),maximumRadiusM=max(radii),medianRadiusM=statistics.median(radii),
@@ -702,6 +734,50 @@ def dictionary(m):
     ]
 
 
+def format_template(path):
+    """Set print defaults and check the Artifact Tool export before streaming rows."""
+    from stream import N, xml, et, zipfile
+    temp=path.with_suffix('.xlsx.part')
+    sheets=0
+    with zipfile.ZipFile(path) as source, zipfile.ZipFile(temp,'w',zipfile.ZIP_DEFLATED) as out:
+        for name in source.namelist():
+            data=source.read(name)
+            if name=='xl/styles.xml':
+                root=et.fromstring(data)
+                fonts=root.find(N('fonts'))
+                fonts[0].find(N('name')).set('val','Helvetica Neue')
+                assert all(f.find(N('name')).get('val')=='Helvetica Neue' for f in fonts)
+                data=xml(root)
+            elif re.fullmatch(r'xl/worksheets/sheet[1-9]\.xml',name):
+                sheets+=1
+                root=et.fromstring(data)
+                summary=name.endswith('/sheet1.xml')
+                assert not root.xpath('//*[@t="e"]')
+                formulas=root.findall('.//'+N('f'))
+                assert len(formulas)==(30 if summary else 0)
+                assert all('#REF!' not in f.text and math.isfinite(float(f.getparent().findtext(N('v')))) for f in formulas)
+                if summary:
+                    assert root.find('.//'+N('sheetView')).get('showGridLines')=='0'
+                    et.SubElement(root.find(N('sheetPr')),N('pageSetUpPr'),fitToPage='1')
+                else:
+                    assert root.find('.//'+N('pane')).get('state')=='frozen'
+                margin=root.find(N('pageMargins'))
+                for side in ('left','right','top','bottom'):
+                    margin.set(side,'0.25')
+                setup=root.find(N('pageSetup'))
+                if setup is None:
+                    setup=et.Element(N('pageSetup'))
+                    root.insert(root.index(margin)+1,setup)
+                setup.set('orientation','landscape')
+                if summary:
+                    setup.set('fitToWidth','1')
+                    setup.set('fitToHeight','0')
+                data=xml(root)
+            out.writestr(name,data)
+    assert sheets==9
+    temp.replace(path)
+
+
 def workbook(version,tools,prepare=False,preview=False):
     import layout, stream, verify
     work=guard(version)
@@ -739,8 +815,11 @@ def workbook(version,tools,prepare=False,preview=False):
     layout.prep(w)
     shutil.copyfile(ROOT/'scripts/workbook.mjs',w/'workbook.mjs')
     subprocess.run(['node',str(w/'workbook.mjs')],check=True)
-    subprocess.run(['pwsh','-NoProfile','-File','scripts/format.ps1','-Scratch',str(w),
-                    '-Tools',str(tools),'-Python',sys.executable],check=True)
+    if tools is None:
+        format_template(w/'format.xlsx')
+    else:
+        subprocess.run(['pwsh','-NoProfile','-File','scripts/format.ps1','-Scratch',str(w),
+                        '-Tools',str(tools),'-Python',sys.executable],check=True)
     if preview:
         return
     stream.assemble(w)
@@ -752,9 +831,15 @@ def workbook(version,tools,prepare=False,preview=False):
          tables={t:sha(table(t,work)) for t in ANALYSIS},statistics=sha(work/'statistics.json'),rawSHA256=sha(assess.F)))
     print('Verified workbook',target.stat().st_size,flush=True)
 
-def pending_examples(work,limit=8):
-    queue=csvrows(table(ANALYSIS[6],work))
-    return list(itertools.islice((row for row in queue if row['Review stage']==STAGES[2]),limit))
+def followup_examples(work,limit=8):
+    # Preserve the priority ordering within each stage. Keep unresolved
+    # cases visible after every occurrence has had its geographic review.
+    queue=list(csvrows(table(ANALYSIS[6],work)))
+    for stage in (STAGES[2],STAGES[1]):
+        examples=[row for row in queue if row['Review stage']==stage]
+        if examples:
+            return examples[:limit]
+    return []
 
 
 def report(work,qa,book):
@@ -780,15 +865,20 @@ def report(work,qa,book):
     def stages(d):
         return [d.get(k,0) for k in outcomes]
     para('# CM Vertebrate Paleontology geographic decisions')
-    para(f'**Internal research · {v} · Incomplete · Import disabled**')
+    coverage='Geographic review in progress' if m['pendingPairs'] else 'Geographic review complete at recorded scales'
+    remaining=(f'{disposition["pending"]:,} still need geographic review. ' if m['pendingPairs'] else
+               'Every occurrence has been assessed. Provisional and unresolved decisions still require evidence. ')
+    para(f'**Internal research · {v} · {coverage} · Import disabled**')
     para(f'This amendment to {m["previousCheckpoint"]} covers all {TOTAL:,} occurrences and all 3,758 original locality and investigation pairs. '
          f'{m["geographicallyReviewed"]:,} occurrences have an evidence-based geographic disposition. '
-         f'{disposition.get("pending",0):,} still need geographic review. A record may be supported only at the scale of a district. '
+         +remaining+'A record may be supported only at the scale of a district. '
          'Geographic review of a defined series does not establish individual field positions, taxonomic identity or institutional verification.')
     tab(['Unit','Accepted','Provisional','Unresolved','Pending'],
         [['Occurrences',*stages(disposition)],['Decision groups within pairs',*stages(m['decisionStages'])]])
-    para(f'{m["finishedPairs"]:,} pairs have a disposition for every occurrence. {m["pendingPairs"]:,} pairs have open rows including '
-         f'{m["partialPairs"]:,} partly examined pairs. {m["splitPairs"]:,} pairs have multiple decisions. '
+    open_pairs=(f'{m["pendingPairs"]:,} pairs have open rows including {m["partialPairs"]:,} partly examined pairs. '
+                if m['pendingPairs'] else '')
+    para(f'{m["finishedPairs"]:,} pairs have a disposition for every occurrence. '+open_pairs+
+         f'{m["splitPairs"]:,} pairs have multiple decisions. '
          f'The {m["reviewBatches"]:,} saved rules can encompass multiple pairs. Splits include explicit specimen exceptions. '
          f'{counts["disputed reviewed"]:,} examined occurrences retain a dispute. Disputes can concern provenance, time or locality and can coexist with a defensible containing area.')
     para('Accepted estimates alone enter the recommendation columns and the internal GeoJSON files. Provisional estimates have separate columns. '
@@ -848,7 +938,7 @@ def report(work,qa,book):
     para('Begin with the following open groups from Unresolved and Priority Review. Check the other members by decision ID. '
          'Pair Queue preserves the earlier ranks, individual outcome counts and largest gaps. Also revisit provisional, disputed and unresolved results as new evidence becomes available.')
     tab(['Decision','Example GBIF','Catalogue','Locality','Rows','Types','Next step'],
-        [[t[k] for k in ('Decision ID','Example gbifID','Example catalogue','Verbatim locality','Records','Types','Next research step')] for t in pending_examples(work)])
+        [[t[k] for k in ('Decision ID','Example gbifID','Example catalogue','Verbatim locality','Records','Types','Next research step')] for t in followup_examples(work)])
     para('## Reproducibility and limits')
     para('Use the source row (header is 1), gbifID, occurrenceID, catalogue string, verbatim locality and the original pair together. '
          'The Decision Crosswalk gives exact membership digests, old parents, new rule, checks and follow-up. Read the full source register for the '
@@ -864,13 +954,17 @@ def report(work,qa,book):
          'The summary formula caches, native links, chart structure and worksheet XML were tested. Desktop Excel and all external links were not tested end to end. '
          'These checks do not establish the accuracy of published sources.')
     para('## Later Atlas use')
+    tab(['Intended internal action','Occurrences'],sorted(qa['actions'].items()))
+    para('The scientific layers contain only accepted estimates. The proposed internal Atlas actions also preserve eligible provisional interpretations. '
+         'Read status, origin, evidence and radius before using a selection. An unmapped record must suppress any existing marker, directions and searchable coordinates. '
+         'The existing Atlas fallback cannot accomplish this with a null override. The 25 exclusions stay in research without a specimen card.')
     para(f'Read research/atlas_exports/current.json in the project root and verify the manifest SHA-256. For this checkpoint the manifest is '
          f'research/atlas_exports/{v}/manifest.json and the adjacent return is {RETURN}. The dated scientific directory is {rel(assess.OUT/v)}. '
          'Use RECONCILIATION.md and the immutable instructions in '+rel(INTAKE/'ATLAS_WEB.md')+'.')
-    tab(['Requested internal action','Rows'],sorted(qa['actions'].items()))
-    para('This file is a complete occurrence inventory for validation only. Import is disabled. The v1 schema uses unresolved with method Awaiting review and an OPEN/ ID for pending cases. '
-         'The former Atlas loader cannot interpret this return directly. Do not substitute a historical release. '
-         'Any later adapter must distinguish explicit removal from retaining the base marker, preserve the 25 exclusions, reconfirm flags from the paired source files and verify the final stored and indexed coordinates. '
+    if m['pendingPairs']:
+        para('The v1 schema uses unresolved with method Awaiting review and an OPEN/ ID for pending cases.')
+    para('Import is disabled. The former Atlas loader cannot interpret this return directly. '
+         'Any later adapter must reconfirm flags from the paired source files and verify the final stored and indexed coordinates. '
          'No release or web change is authorized.')
     path=work/(COL+'_Research_Report.md')
     put(path,'\n'.join(out))
@@ -953,7 +1047,7 @@ def seal(version):
                   dispositions=m['dispositions'],internalDisplay=qa['actions'],pairs=qa['pairs'],types=qa['types'],
                   completedPairs=m['finishedPairs'],pendingPairs=m['pendingPairs'],partiallyReviewedPairs=m['partialPairs'],
                   scientificDirectory=rel(output),internalOnly=True,importReady=False,
-                  reason='Scientific work in progress. A separately validated Atlas adapter and authorization are required.',
+                  reason='Internal research. A separately validated Atlas adapter and authorization are required.',
                   basePaleontology='e364f6744590ec3adeceafa938a9e188d46e856064ef4bb446409b78a7dff4a8',
                   transferredLedgerSHA256='78be7a520bbf2be13b9f46f91d4725bb680d3bc64ce6996f77c7690f043d523a')
     def copy_checked(p,t,h):
@@ -981,12 +1075,15 @@ def seal(version):
         report=rel(output/article.name),workbook=rel(output/spreadsheet.name),returnPath=rel(root/RETURN),
         scientificDirectory=rel(output),amendmentLog=rel(table('Change_Log',output)),verifiedRows=TOTAL,
         pairs=qa['pairs'],completedPairs=m['finishedPairs'],pendingPairs=m['pendingPairs'],typeRows=m['cohorts']['Type'],
-        quality='Source, existing interpretations, schema, evidence joins, routes, geometry, workbook and product hashes checked. Geographic work continues.')
-    next_rows=pending_examples(work,5)
+        quality='Source, existing interpretations, schema, evidence joins, routes, geometry, workbook and product hashes checked. '
+                +('Geographic work continues.' if m['pendingPairs'] else 'Geographic dispositions complete at recorded scales. Primary source follow-up remains open.'))
+    next_rows=followup_examples(work,5)
     handoff=ROOT/'HANDOFF.md'
     prev=handoff.read_text(encoding='utf-8-sig')
     message=[f'# Current CM Vertebrate Paleontology reconciliation · {version}','',
-        '**Internal research in progress. Import disabled.** The earlier handoff below refers to the independent baseline. '
+        ('**Internal research in progress. Import disabled.** ' if m['pendingPairs'] else
+         '**Geographic review complete at recorded scales. Import disabled.** ') +
+        'Earlier handoffs below describe previous revisions and the independent baseline. '
         'Keep its original products, the comparison intake and all frozen versions unchanged. The agreement to compare transferred work is documented in AGENTS.md.','',
         f'All {TOTAL:,} rows checked. Geographic dispositions are '+', '.join(f'{v:,} {k}' for k,v in sorted(m['dispositions'].items()))+'. '
         f'{m["finishedPairs"]:,} pairs have no pending rows. {m["pendingPairs"]:,} need more work including {m["partialPairs"]:,} with partial membership.','',
@@ -996,7 +1093,7 @@ def seal(version):
         'Reopen evidence for pending, disputed, provisional and unresolved cases. Identity screening alone is insufficient to verify holotypes.',
         '3. Work from all live rules under research/locality_investigations/reconciliation after comparing them with the archived inputs. '
         'Do not assign the other members of a pair from a one-row exception. Record every amendment under a later revision.','',
-        '## Next open groups','']
+        '## Next open groups' if m['pendingPairs'] else '## Evidence to follow up after geographic review','']
     for row in next_rows:
         message.append(f'- {row["Decision ID"]}, GBIF {row["Example gbifID"]}, {row["Verbatim locality"]}, {row["Records"]} rows, {row["Types"]} type rows. {row["Next research step"]}')
     message+=['','## Earlier checkpoint preserved below','','---','',prev]
@@ -1029,8 +1126,8 @@ if __name__=='__main__':
     if opts.action=='stage':
         consume(opts.version)
     elif opts.action=='workbook':
-        if not opts.tools or not (opts.tools/'check_style.py').exists():
+        if opts.tools and not (opts.tools/'check_style.py').exists():
             parser.error('Pass --tools with the spreadsheet container_tools directory')
-        workbook(opts.version,opts.tools.resolve(),prepare=opts.prepare)
+        workbook(opts.version,opts.tools.resolve() if opts.tools else None,prepare=opts.prepare)
     else:
         seal(opts.version)

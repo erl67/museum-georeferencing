@@ -63,6 +63,9 @@ def current():
     assert stats['reconciliation']==v and stats['dispositions']==m['dispositions']
     assert sum(m['dispositions'].values())==84309==m['rows']
     assert stats['pendingPairs']+stats['finishedPairs']==3758
+    pending=stats['dispositions'].get('pending',0)
+    assert pending==stats['counts'].get('Awaiting review',0)==84309-m['reviewedOccurrences']
+    assert bool(pending)==bool(stats['pendingPairs'])
     assert stats['distributions']['actions']['no_card']==25
     assert stats['distributions']['actions']==m['internalDisplay']
     assert m['scientificDirectory']==review_dir.relative_to(ROOT).as_posix()
@@ -256,6 +259,18 @@ def deep(work,returned):
             action=j['internalDisplay']
             actions[action]+=1
             assert action==h['internalDisplay']
+            # Routing, evidence and mapping are distinct. In particular, an
+            # unmapped row cannot inherit the existing Atlas base marker.
+            if not c['layer']:
+                assert action=='no_card'
+            elif j['origin']=='catalogue':
+                assert action=='keep_base'
+            elif j['origin']=='supplied':
+                assert action=='use_selected' and g=='1271928639'
+            elif not pos or not urls or xyz[2] is None:
+                assert action=='unmapped' and what!='accepted'
+            else:
+                assert action=='use_selected' and j['origin']=='research'
             assert bool(orig['typeStatus'] or c['identity_check'] or not c['layer'])==(g in exceptions)
             if orig['typeStatus']:
                 reviewtypes.add(g)
@@ -263,7 +278,11 @@ def deep(work,returned):
                 assert exceptions[g]['decisionID']==k and exceptions[g]['occurrenceID']==orig['occurrenceID']
             if i%25000==0:
                 print('Validated',i-1,flush=True)
+    if 'pending' in m['dispositions']:
+        dispositions.setdefault('pending',0)
     assert dispositions==m['dispositions'] and actions==m['distributions']['actions']
+    assert sum(bool(t['pending']) for t in pairstate.values())==m['pendingPairs']
+    assert dispositions['pending']==m['counts'].get('Awaiting review',0)==len(seen)-m['geographicallyReviewed']
     assert len(seen)==84309 and len(reviewtypes)==491 and actions['no_card']==25
     repeated=[g for v in cats.values() if len(v)>1 for g in v]
     assert len(repeated)==26 and set(repeated)&reviewtypes=={'1271968507'}

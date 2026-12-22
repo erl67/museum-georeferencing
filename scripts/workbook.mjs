@@ -65,23 +65,23 @@ one('B61','SHA-256   '+a.sha256);
 if(m.reconciliation){
  one('F3','Internal reconciliation   /   '+m.reconciliation);
  one('B5','Reconciliation progress');
- one('B6','Only accepted estimates appear in the recommendation columns. Filter by Review Stage for pending work.');
+ one('B6','Only accepted estimates appear in the recommendation columns. Filter by Review Stage to find open cases.');
  one('B9','Accepted at stated scale');one('B10','Reviewed, still open');one('B13','Geographic decisions recorded');
  [['New relative to G',c['new G']],['Centre or radius changed from G',c['changed G']],['Same centre and radius as G',c['unchanged G']],
   ['Provisional positions',m.dispositions.provisional||0],['Reviewed without a point',m.dispositions.unresolved||0],
   ['Disputed after review',c['disputed reviewed']],['Earlier outside, now accepted',m.cohorts['Earlier outside'].accepted||0],
   ['Accepted type rows',c['types mapped']]].forEach(([k,n],i)=>line(17+i,k,n));
- one('F30','Decision groups including pending');one('F31','Labels examined in this review');
+ one('F30','Decision groups');one('F31','Labels examined in this review');
  right(34,'Pairs with multiple decisions',m.splitPairs);
  right(35,'Sources used in this review',m.usedSources);
  one('F37','Rows in internal map groups');
  one('F39','Resolution of accepted estimates');
  ['The review covers both prior audits. Shared evidence counts once. Prior positions appear to the right in Specimen Review.',
   'G refers to the independent audit. A0 and A2 are the first and last transferred Atlas versions.',
-  'Prior positions are retained for comparison. A blank recommendation can mean pending, provisional or unresolved.',
+  m.pendingPairs ? 'A blank recommendation can mean pending, provisional or unresolved.' : 'Every occurrence has a geographic decision. Blank recommendations are provisional or unresolved.',
   'Use Decision ID to join the tables. A catalogue number alone cannot identify a specimen.',
   'The internal map uses one symbol per accepted decision group. A shared symbol does not identify a single collecting station.',
-  'This research checkpoint is incomplete. It is not authorized for import or release.'].forEach((t,j)=>one('B'+(52+j),t));
+  'Internal research only. Import and release require separate review and authorization.'].forEach((t,j)=>one('B'+(52+j),t));
  one('B60','Original file modified '+a.modified+' (UTC). Review version '+m.reconciliation+'.');
 }
 for(let z of sheets){
